@@ -12,7 +12,7 @@
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 10,000 | 76.59% | 75.33% | 87.41% | 80.47% | 33.82% | 39 / 5,657 |
 
-750 张图、5,657 条表达，评测样本与 GenMask 项目逐条对齐。输入等比例缩放并补边到 512 × 512，预测 RGB 三通道都 ≥ 128 才记为前景。去补边后用最近邻还原到原图尺寸计分。mIoU 按表达取平均，oIoU 按总交集除以总并集。未在这里评估其他语言或数据集。
+750 张图、5,657 条表达，评测样本与 GenMask 项目逐条对齐。输入等比例缩放并补边到 512 × 512，预测 RGB 三通道都 ≥ 128 才记为前景。去补边后用最近邻还原到原图尺寸计分。mIoU 按表达取平均，oIoU 按总交集除以总并集。此表记录早期推理 batch 1 的单独测试。
 
 ## 环境和下载
 
@@ -86,7 +86,31 @@ datasets/coco/
 
 训练按总步数停止。第二阶段保留 AdamW 状态和采样进度，每轮重新打乱顺序。最终共完成 3 个整轮，又处理了第 4 轮的 22,128 条表达，约占这一轮的 18.34%。学习率为 1e-4，最初 25 步预热，切换 batch size 时不重新预热。独立的 batch 1024、500 步实验未计入这份权重。
 
-## 完整评测
+## 复现三个验证集和五个测试集
+
+先完成上面的 RefCOCO 数据准备，再执行以下命令。RefCOCO+ 和 RefCOCOg 共用同一个图片目录。为复现 GenMask 的编号，需要下载每个数据集的全部标注。评测脚本只对指定的 val、testA、testB 或 test 表达生成结果，额外下载的 train 标注用于转换编号，不用于更新权重。
+
+```bash
+set -euo pipefail
+base=https://huggingface.co/datasets/PaDT-MLLM/RefCOCO/resolve/63c2c228081b35e6023f903e1adbebbacc09d0a2
+for name in refcoco+ refcocog; do
+  splits=(train val testA testB)
+  if [[ "$name" == refcocog ]]; then splits=(train val test); fi
+  for split in "${splits[@]}"; do
+    file="${name}_${split}.json"
+    curl -fL --retry 5 "$base/$file" -o "datasets/padt/$file"
+  done
+  python scripts/prepare_refcoco.py --dataset "$name"
+done
+python scripts/validate_refseg.py --suite all --batch 16
+python scripts/validate_refseg.py --suite all --batch 16 --audit
+```
+
+单卡按顺序推理，默认要求至少 42 GiB 空闲显存，PyTorch 分配上限 24 GiB。也可把两条命令中的 `all` 同时改为 `val` 或 `test`。双卡时分别在两张卡上运行推理命令，追加 `--world 2 --rank 0` 和 `--world 2 --rank 1`，两者完成后只运行一次 CPU 审计。每个分块包括最多 128 条表达，重复运行会跳过已完成的分块。更换推理 batch 时请使用新的 `--out` 目录。
+
+默认输出到 `outputs/validation10000/`。例如 `refcoco/` 对应 RefCOCO val，`refcoco+_testA/` 对应 RefCOCO+ testA。脚本将原图尺寸的二值预测按位压缩保存，审计时重新解码掩码、计算交并集并核对表达顺序。每个划分的 `metrics.json` 保存汇总，`per_expression.json` 保存逐条记录，`train_image` 表示该图像 ID 是否在 RefCOCO train 出现。
+
+## 复现早期单独评测（batch 1）
 
 ```bash
 python scripts/evaluate_refcoco_test.py --project . --split testA --checkpoint weights/checkpoint-10000.pt --out outputs/test10000
