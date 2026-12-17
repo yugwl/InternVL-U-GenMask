@@ -39,9 +39,54 @@ python scripts/infer_mask.py --image example.jpg --text "the woman holding an um
 
 传入原始表达即可，脚本会补全提示词。默认随机种子是 42，复现测试样本时加上 `--image-id` 指定 COCO 数字 ID，初始噪声种子为 42 加图像 ID。
 
-## 完整评测和续训
+## 数据集下载与准备
 
-按数据集许可自行准备 COCO train2014 图片和 RefCOCO UNC 标注。使用可信来源的 pickle 文件。目录中需有 `datasets/coco/train2014/`、`datasets/coco/ref/refcoco/refs(unc).p` 和 `datasets/coco/ref/refcoco/instances.json`。
+单图推理可跳过本节。训练与评测使用 [COCO train2017](https://cocodataset.org/#download) 图片和 [PaDT-MLLM/RefCOCO 固定版本](https://huggingface.co/datasets/PaDT-MLLM/RefCOCO/tree/63c2c228081b35e6023f903e1adbebbacc09d0a2) 中的 RefCOCO UNC 标注。只用 RefCOCO train 更新参数，val 用于开发检查，testA 和 testB 用于测试。本次未混入 RefCOCO+ 或 RefCOCOg。
+
+在 [代码仓库](https://github.com/yugwl/InternVL-U-GenMask) 根目录用 Linux Bash 执行。图片压缩包约 19.3 GB，若已有解压的 train2017，可直接将它放在 `datasets/coco/train2017` 并跳过图片下载和解压两行。训练脚本沿用 `train2014` 这个目录名，软链接让它读取 train2017 中按 12 位图像 ID 命名的 JPEG，无需再下载 2014 图片。
+
+```bash
+set -euo pipefail
+mkdir -p datasets/coco datasets/padt
+curl -fL --retry 5 -C - https://s3.amazonaws.com/images.cocodataset.org/zips/train2017.zip -o datasets/train2017.zip
+unzip -qn datasets/train2017.zip -d datasets/coco
+if [ ! -e datasets/coco/train2014 ] && [ ! -L datasets/coco/train2014 ]; then
+  ln -s train2017 datasets/coco/train2014
+fi
+base=https://huggingface.co/datasets/PaDT-MLLM/RefCOCO/resolve/63c2c228081b35e6023f903e1adbebbacc09d0a2
+for split in train val testA testB; do
+  file="refcoco_${split}.json"
+  curl -fL --retry 5 "$base/$file" -o "datasets/padt/$file"
+done
+python scripts/prepare_refcoco.py
+```
+
+转换脚本按 train、val、testA、testB 的顺序为每条表达编号，并合并同一图像中相同的掩码。四份文件都要下载，才能复现检查点记录的标注顺序和 SHA-256。脚本会校验源文件、图片路径及两份输出的哈希，遇到不同版本的已有标注会停止。已有其他数据集时请使用独立目录，避免覆盖。
+
+```text
+datasets/coco/
+├── train2017/                  # 例如 000000098304.jpg
+├── train2014 -> train2017
+└── ref/refcoco/
+    ├── instances.json
+    └── refs(unc).p
+```
+
+应得到 train 120,624 条、val 10,834 条、testA 5,657 条、testB 5,095 条，共 19,994 张图。转换成功时会打印 `RefCOCO UNC hashes match the step 10000 checkpoint.`。
+
+## Batch size 与训练轮次
+
+每条样本包含一张图片、一条指代表达及对应的目标掩码。同一张图可以出现多次。**1 个 epoch 按训练集的 120,624 条表达计算**。每个 step 表示一次优化器更新，全局 batch size = GPU 数 × 每卡 microbatch × 梯度累积次数。
+
+| 阶段 | step 范围 | GPU 数 | 每卡 microbatch | 累积次数 | 全局 batch size | 处理样本数 | 折合 epoch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 从 InternVL-U 基座开始 | 1–8,000 | 2 | 16 | 1 | 32 | 256,000 | 2.1223 |
+| 从第 8,000 步续训 | 8,001–10,000 | 1 | 8 | 8 | 64 | 128,000 | 1.0611 |
+| 合计 | 10,000 次更新 | | | | | 384,000 | **3.1834** |
+
+训练按总步数停止。第二阶段保留 AdamW 状态和采样进度，每轮重新打乱顺序。最终共完成 3 个整轮，又处理了第 4 轮的 22,128 条表达，约占这一轮的 18.34%。学习率为 1e-4，最初 25 步预热，切换 batch size 时不重新预热。独立的 batch 1024、500 步实验未计入这份权重。
+
+## 完整评测
 
 ```bash
 python scripts/evaluate_refcoco_test.py --project . --split testA --checkpoint weights/checkpoint-10000.pt --out outputs/test10000
@@ -49,19 +94,33 @@ python scripts/evaluate_refcoco_test.py --project . --split testA --checkpoint w
 
 评测脚本验证数据哈希，将原始生成图、二值图、逐样本结果和汇总写入 `outputs/test10000/testA/`。默认要求 GPU 空闲显存至少 30 GiB，其中 PyTorch 分配上限为 12 GiB。
 
-原实验使用完整的 120,624 条训练表达。前 8,000 步全局 batch 为 32，后 2,000 步为 64，累计处理 384,000 条样本。AdamW 学习率 1e-4，预热 25 步。以下示例从第 10,000 步恢复，单卡 microbatch 8，累积 8 次，继续至第 11,000 步。每次训练使用新的输出目录。
+## 从基座复现两阶段训练
+
+先按上文下载基座和数据。下面把第一阶段的多次接续合并为一次双卡任务，保留相同的全局 batch 和更新次数。每次训练使用新的输出目录。原实验使用 BF16 VAE 缓存，先生成一次，两个阶段共用。
+
+```bash
+set -euo pipefail
+cache=cache/refcoco512_vae_bf16_v1
+python scripts/cache_refseg_latents.py --data datasets/coco --model checkpoints/InternVL-U --out "$cache"
+common=(--mode train --model checkpoints/InternVL-U --data datasets/coco --save-every 1000 --packed-lengths --latent-cache "$cache")
+torchrun --standalone --nproc_per_node=2 scripts/train_refseg.py "${common[@]}" \
+  --global-batch 32 --microbatch 16 --steps 8000 --out outputs/stage1
+python scripts/train_refseg.py "${common[@]}" \
+  --resume outputs/stage1/checkpoint-8000.pt --allow-world-resume --allow-batch-resume --allow-performance-resume \
+  --global-batch 64 --microbatch 8 --steps 10000 --cap-gib 16 --reserve-gib 8 --out outputs/stage2
+```
+
+`--steps` 指目标总步数。第二阶段传入 10000，从 8000 恢复后再执行 2000 次更新。每 1000 步保存一次，最终文件为 `outputs/stage2/checkpoint-10000.pt`。脚本会根据卡数和 microbatch 自动计算累积次数。
+
+## 在公开权重上继续训练
+
+以下为额外训练 1,000 步的可选示例，不计入已发布的 10,000 步。单卡全局 batch 为 64，在线编码图像和掩码，无需提前构建缓存。
 
 ```bash
 python scripts/train_refseg.py --mode train --model checkpoints/InternVL-U --data datasets/coco \
   --resume weights/checkpoint-10000.pt --allow-batch-resume --allow-performance-resume \
   --global-batch 64 --microbatch 8 --steps 11000 --save-every 1000 --packed-lengths \
   --cap-gib 24 --reserve-gib 8 --out outputs/continue11000
-```
-
-`--steps` 是目标总步数。去掉 `--resume` 及两个 `--allow-*` 参数可从基座开始训练。示例默认在线编码。原实验使用 BF16 缓存，可先运行下列命令并在训练时追加 `--latent-cache cache/refcoco512_vae_bf16_v1`。
-
-```bash
-python scripts/cache_refseg_latents.py --data datasets/coco --model checkpoints/InternVL-U --out cache/refcoco512_vae_bf16_v1
 ```
 
 公开检查点保留全部 LoRA 张量、AdamW 状态、数据及噪声游标。基座与缓存路径已改为相对路径，因此检查点哈希与原始训练文件不同。训练脚本兼容原始版本的源码哈希，并在恢复时解析相对路径。代码沿用上游 [MIT 许可](LICENSE)，数据和基座请遵守各自的使用条件。
