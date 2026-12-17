@@ -1,0 +1,11 @@
+checkpoints/
+weights/
+outputs/
+cache/
+datasets/
+__pycache__/
+*.pt
+*.safetensors
+.env
+.venv/
+mask.png
